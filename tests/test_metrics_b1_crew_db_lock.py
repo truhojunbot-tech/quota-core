@@ -25,6 +25,17 @@ ROWS = 300
 # ~2.2 s under this slowdown, a 16-row page ~0.1 s.
 SLOW_OPS, SLOW_S = 10, 0.008
 _real_sleep = time.sleep
+READERS = {
+    "ids": lambda db: metrics_b1._task_ids(db, 1000.0, 1000.0 + ROWS),
+    "receipts": lambda db: metrics_b1._receipts(db, 1000.0, 1000.0 + ROWS),
+    "m8": lambda db: metrics_b1._review_followup_metric("alpha", db, 0.0, 10.0 ** 10),
+}
+# The table scans each reader makes; unpaging any one of them must fail.
+SCANS = {
+    "ids": ["tasks"],
+    "receipts": ["tokenomics_shadow_receipts"],
+    "m8": ["tasks", "tokenomics_shadow_receipts"],
+}
 
 
 def _make_db(path: Path) -> None:
@@ -70,10 +81,12 @@ class CrewDbLockTests(unittest.TestCase):
             return conn
         return connect
 
-    def _read_with_writer(self, chunked_select=None):
-        """All three readers under one slowdown while a 1 s-timeout writer commits.
+    def _read_with_writer(self, reader: str, chunked_select=None):
+        """One reader under the slowdown while a 1 s-timeout writer commits.
 
-        Both arms use this, so they differ only in ``chunked_select``.
+        The writer keeps committing until this reader returns, so every scan
+        the reader makes overlaps it (the old shared run finished all writes
+        before M8 began). Every arm differs only in ``chunked_select``.
         """
         started = threading.Event()
         reading = threading.Event()
@@ -81,17 +94,20 @@ class CrewDbLockTests(unittest.TestCase):
         statements: list[str] = []
         waits: list[float] = []
         errors: list[BaseException] = []
+        # Subtests share one DB: writer rows of each run get their own ids.
+        self.runs = getattr(self, "runs", 0) + 1
+        tag = f"w{self.runs}-"
 
         def writer():
             started.wait(10)
             n = 0
-            while reading.is_set() and n < 40:
+            while reading.is_set() and n < 1000:
                 t0 = time.monotonic()
                 try:
                     with closing(sqlite3.connect(self.db, timeout=1.0)) as conn:
                         conn.execute("INSERT INTO tasks (task_id, task_type, description, created_at,"
                                      " receipt_id) VALUES (?,?,?,?,?)",
-                                     (f"w{n}", "implement", "y", 5000.0 + n, f"rw{n}"))
+                                     (f"{tag}{n}", "implement", "y", 5000.0 + n, f"r{tag}{n}"))
                         conn.commit()
                 except BaseException as exc:  # noqa: BLE001 - surfaced by the assert
                     errors.append(exc)
@@ -112,41 +128,53 @@ class CrewDbLockTests(unittest.TestCase):
                 stack.enter_context(item)
             thread.start()
             t0 = time.monotonic()
-            result = {
-                "ids": metrics_b1._task_ids(self.db, 1000.0, 1000.0 + ROWS),
-                "receipts": metrics_b1._receipts(self.db, 1000.0, 1000.0 + ROWS),
-                "m8": metrics_b1._review_followup_metric("alpha", self.db, 0.0, 10.0 ** 10),
-            }
+            result = READERS[reader](self.db)
             elapsed = time.monotonic() - t0
             reading.clear()
             thread.join(10)
         return result, elapsed, errors, waits, statements
 
-    def test_writer_commits_within_1s_while_slow_read_runs(self):
-        result, elapsed, errors, waits, statements = self._read_with_writer()
-        self.assertEqual(errors, [])
-        self.assertGreater(elapsed, 2.0, "the read must be slow enough to overlap the writer")
-        # Each commit got its lock within the writer's 1 s busy timeout (else
-        # errors would hold OperationalError 'database is locked').
-        self.assertGreaterEqual(len(waits), 5)
-        self.assertEqual(result["ids"], {f"t{i}" for i in range(ROWS)})
-        self.assertEqual(len(result["receipts"]), ROWS)
-        self.assertFalse(str(result["m8"].get("reason", "")).startswith("review_followup_db_error"))
-        # No statement pulls whole rows or the large description column.
-        selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
-        self.assertTrue(selects)
-        for sql in selects:
-            self.assertNotIn("*", sql)
-            self.assertNotIn("description", sql)
+    def test_writer_commits_within_1s_while_each_slow_reader_runs(self):
+        for reader in READERS:
+            with self.subTest(reader=reader):
+                result, elapsed, errors, waits, statements = self._read_with_writer(reader)
+                self.assertEqual(errors, [])
+                self.assertGreater(elapsed, 2.0, "the read must be slow enough to overlap the writer")
+                # Each commit got its lock within the writer's 1 s busy timeout
+                # (else errors would hold OperationalError 'database is locked').
+                self.assertGreaterEqual(len(waits), 5)
+                if reader == "ids":
+                    self.assertEqual(result, {f"t{i}" for i in range(ROWS)})
+                elif reader == "receipts":
+                    self.assertEqual(len(result), ROWS)
+                else:
+                    self.assertFalse(str(result.get("reason", "")).startswith("review_followup_db_error"))
+                selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
+                # Every projection the reader makes is a bounded rowid page, and
+                # none pulls whole rows or the large description column.
+                for table in SCANS[reader]:
+                    scans = [sql for sql in selects if f"FROM {table} " in sql + " "]
+                    self.assertTrue(scans, f"{reader} must read {table}")
+                    for sql in scans:
+                        self.assertRegex(sql, r"ORDER BY rowid LIMIT \d+$")
+                for sql in selects:
+                    self.assertNotIn("*", sql)
+                    self.assertNotIn("description", sql)
 
-    def test_control_single_statement_readers_block_the_writer(self):
-        """Same readers, same slowdown, paging removed: the 1 s writer fails."""
-        def one_statement(conn, table, columns, chunk=None):
-            sql = f"SELECT {', '.join(columns)} FROM {table}"
-            return conn.execute(sql).fetchall()
-        _result, _elapsed, errors, _waits, _ = self._read_with_writer(one_statement)
-        self.assertTrue(errors, "a single whole-table statement must starve the writer")
-        self.assertIn("database is locked", str(errors[0]))
+    def test_control_unpaging_any_single_scan_blocks_the_writer(self):
+        """Same reader, same slowdown, one scan unpaged: the 1 s writer fails."""
+        real = metrics_b1._chunked_select
+        for reader, tables in SCANS.items():
+            for table in tables:
+                with self.subTest(reader=reader, table=table):
+                    def one_statement(conn, tbl, columns, chunk=None, params=(), _table=table):
+                        if tbl != _table:
+                            return real(conn, tbl, columns, chunk, params)
+                        sql = f"SELECT {', '.join(columns)} FROM {tbl}"
+                        return conn.execute(sql, params).fetchall()
+                    _result, _elapsed, errors, _waits, _ = self._read_with_writer(reader, one_statement)
+                    self.assertTrue(errors, "a single whole-table statement must starve the writer")
+                    self.assertIn("database is locked", str(errors[0]))
 
     def test_slow_first_page_is_cut_by_the_budget(self):
         """A page slow from its first row closes at the budget, not at its LIMIT."""
@@ -218,6 +246,48 @@ class CrewDbLockTests(unittest.TestCase):
         self.assertIsNone(metrics_b1._task_ids(bad, 0, 1))
         m8 = metrics_b1._review_followup_metric("alpha", bad, 0, 1)
         self.assertTrue(m8["reason"].startswith("review_followup_db_error:"))
+
+
+class WindowParityTests(unittest.TestCase):
+    """Paged readers return what the former single WHERE-filtered SELECT did."""
+
+    def _db(self, kind: str) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = Path(tmp.name) / "tasks.db"
+        econ = json.dumps({"uncached_input_tokens": 1})
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute(f"CREATE TABLE tasks (task_id TEXT, created_at {kind})")
+            conn.execute(f"CREATE TABLE tokenomics_shadow_receipts (economics_json TEXT, created_at {kind})")
+            # Undecodable payloads outside the window, never selected by the old
+            # WHERE. TEXT affinity compares as text, where '99' >= '100.0'.
+            for at in ((99, 200, None) if kind == "REAL" else ("0", "300", None)):
+                conn.execute("INSERT INTO tasks VALUES (CAST(x'80' AS TEXT), ?)", (at,))
+                conn.execute("INSERT INTO tokenomics_shadow_receipts VALUES (CAST(x'80' AS TEXT), ?)", (at,))
+            for i, at in enumerate((100, 150, 150.5, 199.9, "150")):
+                conn.execute("INSERT INTO tasks VALUES (?, ?)", (f"t{i}", at))
+                conn.execute("INSERT INTO tokenomics_shadow_receipts VALUES (?, ?)", (econ, at))
+            conn.commit()
+        return db
+
+    @staticmethod
+    def _where(db: Path, sql: str) -> list:
+        with closing(sqlite3.connect(db)) as conn:
+            return [row[0] for row in conn.execute(sql + " WHERE created_at >= ? AND created_at < ?",
+                                                   (100.0, 200.0))]
+
+    def test_readers_match_the_where_filter_for_real_and_text_timestamps(self):
+        for kind in ("REAL", "TEXT"):
+            with self.subTest(kind=kind):
+                db = self._db(kind)
+                ids = metrics_b1._task_ids(db, 100.0, 200.0)
+                receipts = metrics_b1._receipts(db, 100.0, 200.0)
+                expected_ids = set(self._where(db, "SELECT task_id FROM tasks"))
+                expected_receipts = [json.loads(raw) for raw in
+                                     self._where(db, "SELECT economics_json FROM tokenomics_shadow_receipts")]
+                self.assertTrue(expected_ids)
+                self.assertEqual(ids, expected_ids)
+                self.assertEqual(receipts, expected_receipts)
 
 
 if __name__ == "__main__":

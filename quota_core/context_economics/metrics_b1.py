@@ -238,14 +238,16 @@ def _connect_ro(db_path: Path) -> sqlite3.Connection:
 
 
 def _chunked_select(conn: sqlite3.Connection, table: str, columns: list[str],
-                    chunk: int | None = None) -> list[tuple]:
+                    chunk: int | None = None, params: tuple = ()) -> list[tuple]:
     """All rows of ``columns`` from ``table``, a bounded number of rows per statement.
 
     Keyset pagination on rowid: the first statement has no lower bound, later
     ones resume strictly after the last delivered rowid. Rows are stepped one
     at a time and the statement is closed once it has run _STATEMENT_BUDGET_S
-    (after at least one row, so the scan always advances). Filters stay in
-    Python so no statement scans past its LIMIT looking for matches.
+    (after at least one row, so the scan always advances). ``columns`` are SQL
+    expressions and ``params`` bind their placeholders; there is no WHERE
+    filter, so no statement scans past its LIMIT looking for matches. A filter
+    is projected instead (see _windowed).
     """
     top = max(1, chunk or _CHUNK_ROWS)
     step = top
@@ -256,7 +258,8 @@ def _chunked_select(conn: sqlite3.Connection, table: str, columns: list[str],
     last: int | None = None
     while True:
         started = time.monotonic()
-        cursor = conn.execute(first_sql, (step,)) if last is None else conn.execute(next_sql, (last, step))
+        cursor = (conn.execute(first_sql, (*params, step)) if last is None
+                  else conn.execute(next_sql, (*params, last, step)))
         got = 0
         cut = False
         try:
@@ -280,8 +283,22 @@ def _chunked_select(conn: sqlite3.Connection, table: str, columns: list[str],
             step = min(top, step * 2)
 
 
-def _in_window(value: object, since: float, until: float) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and since <= value < until
+_IN_WINDOW_SQL = "(created_at >= ? AND created_at < ?)"
+
+
+def _windowed(conn: sqlite3.Connection, table: str, column: str,
+              since: float, until: float) -> list[tuple]:
+    """``column`` of the rows with since <= created_at < until, paged by rowid.
+
+    The window test stays in SQLite (same affinity rules as the former WHERE
+    clause, so TEXT timestamps compare as before) and gates the payload with
+    CASE: rows outside the window come back as NULL and are never decoded, so
+    one undecodable row outside the window cannot fail the read.
+    """
+    rows = _chunked_select(conn, table,
+                           [_IN_WINDOW_SQL, f"CASE WHEN {_IN_WINDOW_SQL} THEN {column} END"],
+                           params=(since, until, since, until))
+    return [(value,) for matched, value in rows if matched]
 
 
 def _receipts(db_path: Path, since: float, until: float) -> list[dict[str, object]]:
@@ -289,10 +306,7 @@ def _receipts(db_path: Path, since: float, until: float) -> list[dict[str, objec
         return []
     try:
         with closing(_connect_ro(db_path)) as conn:
-            rows = [(raw,) for raw, created in
-                    _chunked_select(conn, "tokenomics_shadow_receipts",
-                                    ["economics_json", "created_at"])
-                    if _in_window(created, since, until)]
+            rows = _windowed(conn, "tokenomics_shadow_receipts", "economics_json", since, until)
     except sqlite3.Error:
         return []
     out = []
@@ -311,9 +325,7 @@ def _task_ids(db_path: Path, since: float, until: float) -> set[str] | None:
         return None
     try:
         with closing(_connect_ro(db_path)) as conn:
-            rows = [(task_id,) for task_id, created in
-                    _chunked_select(conn, "tasks", ["task_id", "created_at"])
-                    if _in_window(created, since, until)]
+            rows = _windowed(conn, "tasks", "task_id", since, until)
     except sqlite3.Error:
         return None
     return {row[0] for row in rows if isinstance(row[0], str)}
