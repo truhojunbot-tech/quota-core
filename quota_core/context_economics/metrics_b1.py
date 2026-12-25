@@ -15,6 +15,7 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import time
 from collections import defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
@@ -211,15 +212,101 @@ def _row(bot: str, metric: str, source: str | None, n: int | None, value: object
     return result
 
 
+# Crew tasks.db files are large rollback-journal DBs (athena: 735 MB, ~110 KB per
+# row) written by live crew servers. One statement that scans a whole table
+# holds a SHARED lock for its full duration and stalls every writer (12-25
+# incident, quota-core#126). Reads therefore page through the table by rowid:
+# each statement reads at most _CHUNK_ROWS rows and is closed as soon as it has
+# run for _STATEMENT_BUDGET_S, so one lock hold is bounded by the budget plus
+# one row, and the lock is released between statements.
+_CHUNK_ROWS = 16
+# Cold-cache reads under host memory pressure measured 3 s for one 64-row page
+# of athena tasks.db (12-25): columns after `description` sit behind its
+# overflow pages. A page cut by the budget halves the next page size; fast
+# pages grow back to _CHUNK_ROWS.
+_STATEMENT_BUDGET_S = 0.2
+# Pause between pages, as a multiple of the last statement's time, so the job
+# holds a SHARED lock at most ~1/4 of its read time and writers get the gaps.
+_YIELD_FACTOR = 3.0
+_BUSY_TIMEOUT_S = 30.0
+
+
+def _connect_ro(db_path: Path) -> sqlite3.Connection:
+    """Autocommit read-only connection: no transaction outlives a statement."""
+    return sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True,
+                           timeout=_BUSY_TIMEOUT_S, isolation_level=None)
+
+
+def _chunked_select(conn: sqlite3.Connection, table: str, columns: list[str],
+                    chunk: int | None = None, params: tuple = ()) -> list[tuple]:
+    """All rows of ``columns`` from ``table``, a bounded number of rows per statement.
+
+    Keyset pagination on rowid: the first statement has no lower bound, later
+    ones resume strictly after the last delivered rowid. Rows are stepped one
+    at a time and the statement is closed once it has run _STATEMENT_BUDGET_S
+    (after at least one row, so the scan always advances). ``columns`` are SQL
+    expressions and ``params`` bind their placeholders; there is no WHERE
+    filter, so no statement scans past its LIMIT looking for matches. A filter
+    is projected instead (see _windowed).
+    """
+    top = max(1, chunk or _CHUNK_ROWS)
+    step = top
+    cols = ", ".join(columns)
+    first_sql = f"SELECT rowid, {cols} FROM {table} ORDER BY rowid LIMIT ?"
+    next_sql = f"SELECT rowid, {cols} FROM {table} WHERE rowid > ? ORDER BY rowid LIMIT ?"
+    out: list[tuple] = []
+    last: int | None = None
+    while True:
+        started = time.monotonic()
+        cursor = (conn.execute(first_sql, (*params, step)) if last is None
+                  else conn.execute(next_sql, (*params, last, step)))
+        got = 0
+        cut = False
+        try:
+            for row in cursor:
+                out.append(row[1:])
+                last = row[0]
+                got += 1
+                if got < step and time.monotonic() - started >= _STATEMENT_BUDGET_S:
+                    cut = True
+                    break
+        finally:
+            # Resets the statement: in autocommit mode this releases the SHARED lock.
+            cursor.close()
+        took = time.monotonic() - started
+        if not cut and got < step:
+            return out
+        time.sleep(min(1.0, max(0.002, took * _YIELD_FACTOR)))
+        if cut or took >= _STATEMENT_BUDGET_S:
+            step = max(1, min(step, got) // 2)
+        elif took < _STATEMENT_BUDGET_S / 4:
+            step = min(top, step * 2)
+
+
+_IN_WINDOW_SQL = "(created_at >= ? AND created_at < ?)"
+
+
+def _windowed(conn: sqlite3.Connection, table: str, column: str,
+              since: float, until: float) -> list[tuple]:
+    """``column`` of the rows with since <= created_at < until, paged by rowid.
+
+    The window test stays in SQLite (same affinity rules as the former WHERE
+    clause, so TEXT timestamps compare as before) and gates the payload with
+    CASE: rows outside the window come back as NULL and are never decoded, so
+    one undecodable row outside the window cannot fail the read.
+    """
+    rows = _chunked_select(conn, table,
+                           [_IN_WINDOW_SQL, f"CASE WHEN {_IN_WINDOW_SQL} THEN {column} END"],
+                           params=(since, until, since, until))
+    return [(value,) for matched, value in rows if matched]
+
+
 def _receipts(db_path: Path, since: float, until: float) -> list[dict[str, object]]:
     if not db_path.is_file():
         return []
     try:
-        with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-            rows = conn.execute(
-                "SELECT economics_json FROM tokenomics_shadow_receipts "
-                "WHERE created_at >= ? AND created_at < ?", (since, until)
-            ).fetchall()
+        with closing(_connect_ro(db_path)) as conn:
+            rows = _windowed(conn, "tokenomics_shadow_receipts", "economics_json", since, until)
     except sqlite3.Error:
         return []
     out = []
@@ -237,9 +324,8 @@ def _task_ids(db_path: Path, since: float, until: float) -> set[str] | None:
     if not db_path.is_file():
         return None
     try:
-        with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-            rows = conn.execute("SELECT task_id FROM tasks WHERE created_at >= ? AND created_at < ?",
-                                (since, until)).fetchall()
+        with closing(_connect_ro(db_path)) as conn:
+            rows = _windowed(conn, "tasks", "task_id", since, until)
     except sqlite3.Error:
         return None
     return {row[0] for row in rows if isinstance(row[0], str)}
@@ -401,17 +487,22 @@ def _review_followup_metric(bot: str, db: Path, since: float, until: float) -> d
     if not db.is_file():
         return _row(bot, "M8", None, 0, None, "no_tasks_db")
     try:
-        with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(_connect_ro(db)) as conn:
             task_columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
             receipt_columns = {row[1] for row in conn.execute("PRAGMA table_info(tokenomics_shadow_receipts)")}
             needed_tasks = {"task_id", "task_type", "context", "verdict", "result_posted_at", "created_at", "receipt_id"}
             needed_receipts = {"task_id", "shadow_recommendation_json", "actual_execution_json"}
             if not needed_tasks <= task_columns or not needed_receipts <= receipt_columns:
                 return _row(bot, "M8", str(db), None, None, "review_followup_columns_unavailable")
-            tasks = {row["task_id"]: dict(row) for row in conn.execute("SELECT * FROM tasks")}
-            receipts = {row["task_id"]: dict(row) for row in
-                        conn.execute("SELECT * FROM tokenomics_shadow_receipts")}
+            # Only the columns this join reads; never description/result blobs.
+            task_cols = sorted((needed_tasks | {"status", "pr_number"}) & task_columns)
+            receipt_cols = sorted(needed_receipts)
+            tasks = {row["task_id"]: row for row in
+                     (dict(zip(task_cols, values)) for values in
+                      _chunked_select(conn, "tasks", task_cols))}
+            receipts = {row["task_id"]: row for row in
+                        (dict(zip(receipt_cols, values)) for values in
+                         _chunked_select(conn, "tokenomics_shadow_receipts", receipt_cols))}
     except sqlite3.Error as exc:
         return _row(bot, "M8", str(db), None, None, f"review_followup_db_error:{type(exc).__name__}")
     known = correct = eligible = unknown = 0
