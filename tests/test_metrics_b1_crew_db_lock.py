@@ -162,6 +162,23 @@ class CrewDbLockTests(unittest.TestCase):
         self.assertEqual(got, expected)
         self.assertEqual(len(receipts), ROWS)
 
+    def test_slow_page_halves_the_next_statement(self):
+        statements: list[tuple[str, int]] = []
+        clock = iter(x * 0.5 for x in range(10 ** 6))  # every statement "takes" 0.5 s
+
+        with closing(metrics_b1._connect_ro(self.db)) as conn:
+            real = conn.execute
+
+            class Spy:
+                def execute(self, sql, params=()):
+                    statements.append((sql, params[1] if len(params) > 1 else None))
+                    return real(sql, params)
+            with patch.object(metrics_b1.time, "monotonic", lambda: next(clock)):
+                rows = metrics_b1._chunked_select(Spy(), "tasks", ["task_id"], chunk=16)
+        self.assertEqual(len(rows), ROWS)
+        limits = [limit for _, limit in statements]
+        self.assertEqual(limits[:6], [16, 8, 4, 2, 1, 1])
+
     def test_missing_and_unreadable_db_degrade_as_before(self):
         missing = self.db.with_name("missing.db")
         self.assertEqual(metrics_b1._receipts(missing, 0, 1), [])
