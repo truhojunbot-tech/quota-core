@@ -7,6 +7,7 @@ must commit while a slow read is in progress.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import tempfile
@@ -20,7 +21,10 @@ from unittest.mock import patch
 from quota_core.context_economics import metrics_b1
 
 ROWS = 300
-SLOW_OPS, SLOW_S = 50, 0.004
+# ~5-9 SQLite VM ops per row here: a single statement over one table runs
+# ~2.2 s under this slowdown, a 16-row page ~0.1 s.
+SLOW_OPS, SLOW_S = 10, 0.008
+_real_sleep = time.sleep
 
 
 def _make_db(path: Path) -> None:
@@ -49,7 +53,7 @@ class CrewDbLockTests(unittest.TestCase):
         self.db = Path(tmp.name) / "tasks.db"
         _make_db(self.db)
 
-    def _slow_connect(self, started: threading.Event, statements: list[str], ops: int = SLOW_OPS):
+    def _slow_connect(self, started: threading.Event, statements: list[str]):
         real = metrics_b1._connect_ro
 
         def connect(path):
@@ -57,16 +61,20 @@ class CrewDbLockTests(unittest.TestCase):
 
             def slow():
                 started.set()
-                time.sleep(SLOW_S)
+                _real_sleep(SLOW_S)
                 return 0
             # Every statement gets slow in proportion to the rows it reads, so a
-            # whole-table statement would hold its lock for seconds.
-            conn.set_progress_handler(slow, ops)
+            # whole-table statement holds its lock for seconds.
+            conn.set_progress_handler(slow, SLOW_OPS)
             conn.set_trace_callback(statements.append)
             return conn
         return connect
 
-    def test_writer_commits_within_1s_while_slow_read_runs(self):
+    def _read_with_writer(self, chunked_select=None):
+        """All three readers under one slowdown while a 1 s-timeout writer commits.
+
+        Both arms use this, so they differ only in ``chunked_select``.
+        """
         started = threading.Event()
         reading = threading.Event()
         reading.set()
@@ -77,7 +85,7 @@ class CrewDbLockTests(unittest.TestCase):
         def writer():
             started.wait(10)
             n = 0
-            while reading.is_set() and n < 400:
+            while reading.is_set() and n < 40:
                 t0 = time.monotonic()
                 try:
                     with closing(sqlite3.connect(self.db, timeout=1.0)) as conn:
@@ -92,25 +100,38 @@ class CrewDbLockTests(unittest.TestCase):
                 n += 1
                 time.sleep(0.05)
 
+        # The between-page yield is not under test here; a small factor keeps
+        # the run short. Page size and statement budget are production values.
+        patches = [patch.object(metrics_b1, "_connect_ro", self._slow_connect(started, statements)),
+                   patch.object(metrics_b1, "_YIELD_FACTOR", 0.25)]
+        if chunked_select is not None:
+            patches.append(patch.object(metrics_b1, "_chunked_select", chunked_select))
         thread = threading.Thread(target=writer)
-        with patch.object(metrics_b1, "_CHUNK_ROWS", 8), \
-                patch.object(metrics_b1, "_connect_ro", self._slow_connect(started, statements)):
+        with contextlib.ExitStack() as stack:
+            for item in patches:
+                stack.enter_context(item)
             thread.start()
             t0 = time.monotonic()
-            ids = metrics_b1._task_ids(self.db, 1000.0, 1000.0 + ROWS)
-            receipts = metrics_b1._receipts(self.db, 1000.0, 1000.0 + ROWS)
-            m8 = metrics_b1._review_followup_metric("alpha", self.db, 0.0, 10.0 ** 10)
+            result = {
+                "ids": metrics_b1._task_ids(self.db, 1000.0, 1000.0 + ROWS),
+                "receipts": metrics_b1._receipts(self.db, 1000.0, 1000.0 + ROWS),
+                "m8": metrics_b1._review_followup_metric("alpha", self.db, 0.0, 10.0 ** 10),
+            }
             elapsed = time.monotonic() - t0
             reading.clear()
             thread.join(10)
+        return result, elapsed, errors, waits, statements
+
+    def test_writer_commits_within_1s_while_slow_read_runs(self):
+        result, elapsed, errors, waits, statements = self._read_with_writer()
         self.assertEqual(errors, [])
-        self.assertGreater(elapsed, 1.0, "the read must be slow enough to overlap the writer")
+        self.assertGreater(elapsed, 2.0, "the read must be slow enough to overlap the writer")
         # Each commit got its lock within the writer's 1 s busy timeout (else
         # errors would hold OperationalError 'database is locked').
-        self.assertGreaterEqual(len(waits), 3)
-        self.assertEqual(ids, {f"t{i}" for i in range(ROWS)})
-        self.assertEqual(len(receipts), ROWS)
-        self.assertFalse(str(m8.get("reason", "")).startswith("review_followup_db_error"))
+        self.assertGreaterEqual(len(waits), 5)
+        self.assertEqual(result["ids"], {f"t{i}" for i in range(ROWS)})
+        self.assertEqual(len(result["receipts"]), ROWS)
+        self.assertFalse(str(result["m8"].get("reason", "")).startswith("review_followup_db_error"))
         # No statement pulls whole rows or the large description column.
         selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
         self.assertTrue(selects)
@@ -118,48 +139,50 @@ class CrewDbLockTests(unittest.TestCase):
             self.assertNotIn("*", sql)
             self.assertNotIn("description", sql)
 
-    def test_control_whole_table_statement_blocks_the_writer(self):
-        """The old single-statement read under the same slowdown starves a 1 s writer."""
-        started = threading.Event()
-        conn = self._slow_connect(started, [], ops=10)(self.db)
-        outcome: list[object] = []
+    def test_control_single_statement_readers_block_the_writer(self):
+        """Same readers, same slowdown, paging removed: the 1 s writer fails."""
+        def one_statement(conn, table, columns, chunk=None):
+            sql = f"SELECT {', '.join(columns)} FROM {table}"
+            return conn.execute(sql).fetchall()
+        _result, _elapsed, errors, _waits, _ = self._read_with_writer(one_statement)
+        self.assertTrue(errors, "a single whole-table statement must starve the writer")
+        self.assertIn("database is locked", str(errors[0]))
 
-        def writer():
-            go.wait(10)
-            try:
-                with closing(sqlite3.connect(self.db, timeout=1.0)) as wconn:
-                    wconn.execute("INSERT INTO tasks (task_id, task_type, description, created_at,"
-                                  " receipt_id) VALUES ('w', 'implement', 'y', 1.0, 'rw')")
-                    wconn.commit()
-                outcome.append("committed")
-            except sqlite3.OperationalError as exc:
-                outcome.append(str(exc))
-
-        go = threading.Event()
-        thread = threading.Thread(target=writer)
-        thread.start()
-        with closing(conn):
+    def test_slow_first_page_is_cut_by_the_budget(self):
+        """A page slow from its first row closes at the budget, not at its LIMIT."""
+        statements: list[str] = []
+        with closing(metrics_b1._connect_ro(self.db)) as conn:
+            conn.set_trace_callback(statements.append)
+            slowing = [True]  # only the first statement is slow
+            conn.set_progress_handler(lambda: (_real_sleep(0.02) if slowing[0] else None) or 0, 5)
             t0 = time.monotonic()
-            cursor = conn.execute("SELECT * FROM tasks")
-            cursor.fetchone()  # the statement is live: its SHARED lock is held
-            go.set()
-            cursor.fetchall()
-            held = time.monotonic() - t0
-        thread.join(10)
-        self.assertGreater(held, 1.0)
-        self.assertEqual(outcome, ["database is locked"])
+            cursor_times: list[float] = []
+            def sleep(seconds):
+                cursor_times.append(time.monotonic() - t0)
+                slowing[0] = False
+            with patch.object(metrics_b1.time, "sleep", sleep):
+                rows = metrics_b1._chunked_select(conn, "tasks", ["task_id", "created_at"])
+        self.assertEqual(len(rows), ROWS)
+        # The first statement ended within the budget plus a couple of rows, far
+        # before 16 slow rows would have finished.
+        self.assertLess(cursor_times[0], metrics_b1._STATEMENT_BUDGET_S + 0.6)
+        limits = [int(sql.rsplit("LIMIT", 1)[1]) for sql in statements if "LIMIT" in sql]
+        self.assertEqual(limits[0], metrics_b1._CHUNK_ROWS)
+        self.assertLess(limits[1], metrics_b1._CHUNK_ROWS)
 
     def test_chunked_select_reads_every_row_with_sparse_rowids(self):
         with closing(sqlite3.connect(self.db)) as conn:
             conn.execute("DELETE FROM tasks WHERE rowid % 7 = 0")
-            conn.execute("INSERT INTO tasks (rowid, task_id, created_at) VALUES (?,?,?)",
-                         (10 ** 12, "far", 1.0))
+            for rowid, task_id in ((10 ** 12, "far"), (2 ** 63 - 1, "max"), (-(2 ** 63), "min")):
+                conn.execute("INSERT INTO tasks (rowid, task_id, created_at) VALUES (?,?,?)",
+                             (rowid, task_id, 1.0))
             conn.commit()
             expected = [r[0] for r in conn.execute("SELECT task_id FROM tasks ORDER BY rowid")]
         with closing(metrics_b1._connect_ro(self.db)) as conn:
             got = [r[0] for r in metrics_b1._chunked_select(conn, "tasks", ["task_id"], chunk=5)]
             receipts = metrics_b1._chunked_select(conn, "tokenomics_shadow_receipts", ["task_id"], chunk=5)
         self.assertEqual(got, expected)
+        self.assertEqual((got[0], got[-1]), ("min", "max"))
         self.assertEqual(len(receipts), ROWS)
 
     def test_slow_page_halves_the_next_statement(self):
@@ -172,14 +195,15 @@ class CrewDbLockTests(unittest.TestCase):
 
             class Spy:
                 def execute(self, sql, params=()):
-                    statements.append((sql, params[1] if len(params) > 1 else None))
+                    statements.append((sql, params[-1]))
                     return real(sql, params)
             with patch.object(metrics_b1.time, "monotonic", lambda: next(clock)), \
                     patch.object(metrics_b1.time, "sleep", sleeps.append):
                 rows = metrics_b1._chunked_select(Spy(), "tasks", ["task_id"], chunk=16)
         self.assertEqual(len(rows), ROWS)
         limits = [limit for _, limit in statements]
-        self.assertEqual(limits[:6], [16, 8, 4, 2, 1, 1])
+        # The budget cuts the first page after one row; later pages stay at one row.
+        self.assertEqual(limits[:4], [16, 1, 1, 1])
         # The job yields between pages (3x the statement time, capped at 1 s).
         self.assertEqual(len(sleeps), len(statements) - 1)
         self.assertTrue(all(s == 1.0 for s in sleeps))

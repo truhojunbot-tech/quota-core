@@ -216,14 +216,15 @@ def _row(bot: str, metric: str, source: str | None, n: int | None, value: object
 # row) written by live crew servers. One statement that scans a whole table
 # holds a SHARED lock for its full duration and stalls every writer (12-25
 # incident, quota-core#126). Reads therefore page through the table by rowid:
-# each statement reads at most _CHUNK_ROWS rows and the lock is released
-# between statements, so a writer waits for one page at most.
+# each statement reads at most _CHUNK_ROWS rows and is closed as soon as it has
+# run for _STATEMENT_BUDGET_S, so one lock hold is bounded by the budget plus
+# one row, and the lock is released between statements.
 _CHUNK_ROWS = 16
-# A page whose statement took longer than this is halved (down to one row);
-# fast pages grow back to _CHUNK_ROWS. Cold-cache reads under host memory
-# pressure measured 3 s for one 64-row page of athena tasks.db (12-25), because
-# columns after `description` sit behind its overflow pages.
-_SLOW_STATEMENT_S = 0.2
+# Cold-cache reads under host memory pressure measured 3 s for one 64-row page
+# of athena tasks.db (12-25): columns after `description` sit behind its
+# overflow pages. A page cut by the budget halves the next page size; fast
+# pages grow back to _CHUNK_ROWS.
+_STATEMENT_BUDGET_S = 0.2
 # Pause between pages, as a multiple of the last statement's time, so the job
 # holds a SHARED lock at most ~1/4 of its read time and writers get the gaps.
 _YIELD_FACTOR = 3.0
@@ -240,29 +241,42 @@ def _chunked_select(conn: sqlite3.Connection, table: str, columns: list[str],
                     chunk: int | None = None) -> list[tuple]:
     """All rows of ``columns`` from ``table``, a bounded number of rows per statement.
 
-    Keyset pagination on rowid: each statement reads at most ``chunk`` rows
-    whatever the rowid spacing, and filters stay in Python so no statement
-    scans past its LIMIT looking for matches. A slow statement halves the
-    next page so one lock hold stays near _SLOW_STATEMENT_S.
+    Keyset pagination on rowid: the first statement has no lower bound, later
+    ones resume strictly after the last delivered rowid. Rows are stepped one
+    at a time and the statement is closed once it has run _STATEMENT_BUDGET_S
+    (after at least one row, so the scan always advances). Filters stay in
+    Python so no statement scans past its LIMIT looking for matches.
     """
     top = max(1, chunk or _CHUNK_ROWS)
     step = top
-    sql = f"SELECT rowid, {', '.join(columns)} FROM {table} WHERE rowid > ? ORDER BY rowid LIMIT ?"
+    cols = ", ".join(columns)
+    first_sql = f"SELECT rowid, {cols} FROM {table} ORDER BY rowid LIMIT ?"
+    next_sql = f"SELECT rowid, {cols} FROM {table} WHERE rowid > ? ORDER BY rowid LIMIT ?"
     out: list[tuple] = []
-    last = -(2 ** 63)
+    last: int | None = None
     while True:
         started = time.monotonic()
-        # fetchall() exhausts the statement, which releases the SHARED lock.
-        batch = conn.execute(sql, (last, step)).fetchall()
+        cursor = conn.execute(first_sql, (step,)) if last is None else conn.execute(next_sql, (last, step))
+        got = 0
+        cut = False
+        try:
+            for row in cursor:
+                out.append(row[1:])
+                last = row[0]
+                got += 1
+                if got < step and time.monotonic() - started >= _STATEMENT_BUDGET_S:
+                    cut = True
+                    break
+        finally:
+            # Resets the statement: in autocommit mode this releases the SHARED lock.
+            cursor.close()
         took = time.monotonic() - started
-        out.extend(row[1:] for row in batch)
-        if len(batch) < step:
+        if not cut and got < step:
             return out
-        last = batch[-1][0]
         time.sleep(min(1.0, max(0.002, took * _YIELD_FACTOR)))
-        if took > _SLOW_STATEMENT_S:
-            step = max(1, step // 2)
-        elif took < _SLOW_STATEMENT_S / 4:
+        if cut or took >= _STATEMENT_BUDGET_S:
+            step = max(1, min(step, got) // 2)
+        elif took < _STATEMENT_BUDGET_S / 4:
             step = min(top, step * 2)
 
 
