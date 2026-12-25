@@ -224,6 +224,9 @@ _CHUNK_ROWS = 16
 # pressure measured 3 s for one 64-row page of athena tasks.db (12-25), because
 # columns after `description` sit behind its overflow pages.
 _SLOW_STATEMENT_S = 0.2
+# Pause between pages, as a multiple of the last statement's time, so the job
+# holds a SHARED lock at most ~1/4 of its read time and writers get the gaps.
+_YIELD_FACTOR = 3.0
 _BUSY_TIMEOUT_S = 30.0
 
 
@@ -256,6 +259,7 @@ def _chunked_select(conn: sqlite3.Connection, table: str, columns: list[str],
         if len(batch) < step:
             return out
         last = batch[-1][0]
+        time.sleep(min(1.0, max(0.002, took * _YIELD_FACTOR)))
         if took > _SLOW_STATEMENT_S:
             step = max(1, step // 2)
         elif took < _SLOW_STATEMENT_S / 4:
