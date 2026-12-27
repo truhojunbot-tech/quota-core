@@ -267,6 +267,33 @@ class HookCoverageGuardTests(_HourlyFixture):
         self.assertEqual(self._snapshot(), before)
         self.assertEqual(sum("kept stored hour" in line for line in err.splitlines()), 4)
 
+    def test_invalid_hook_timestamps_are_not_coverage(self):
+        """NaN, -inf and unrepresentable stamps never prove coverage or abort the run."""
+        now = H + timedelta(hours=1, minutes=7)  # windows 22Z, 21Z, 20Z, 19Z
+        valid = json.dumps({"bot": "alpha", "ts": (H + timedelta(hours=1, minutes=1)).isoformat()})
+        cases = {"nan": '{"bot": "alpha", "ts": NaN}\n' + valid + "\n",
+                 "neg_inf": '{"bot": "alpha", "ts": -1e999}\n' + valid + "\n",
+                 "ms_epoch": '{"bot": "alpha", "ts": 1793226600000}\n'}
+        for name, hooks in cases.items():
+            with self.subTest(case=name):
+                for path in self.out.glob("*"):
+                    path.unlink()
+                self.hook_log.write_text(self.early_hook, encoding="utf-8")
+                self.assertEqual(self._run(now, now), 0)
+                for suffix in ("json", "txt"):  # 19Z has no stored hour this time
+                    (self.out / f"20261028T19Z.{suffix}").unlink()
+                before = self._snapshot()
+                self.hook_log.write_text(hooks, encoding="utf-8")
+                status, err = self._run_logged(now, now + timedelta(hours=1))
+                self.assertEqual(status, 0, err)
+                after = self._snapshot()
+                self.assertEqual({k: v for k, v in after.items() if "T19Z" not in k}, before)
+                self.assertIn("20261028T19Z.json", after)
+                self.assertIn("20261028T19Z.txt", after)
+                skips = [line for line in err.splitlines() if "kept stored hour" in line]
+                self.assertEqual(sorted(line.split(":")[0] for line in skips),
+                                 [f"metrics_b1_hourly 20261028T{hour}Z" for hour in (20, 21, 22)])
+
     def test_hour_without_a_stored_file_is_still_written(self):
         self.hook_log.write_text("", encoding="utf-8")
         now = H + timedelta(hours=1, minutes=7)

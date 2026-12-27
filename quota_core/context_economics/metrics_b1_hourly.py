@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -79,9 +80,26 @@ def hook_input(current: Path, scratch_dir: Path) -> Iterator[tuple[Path, str]]:
             joined.unlink(missing_ok=True)
 
 
+def _coverage_stamp(value: object) -> float | None:
+    """A hook ``ts`` usable as coverage: finite and a representable UTC time."""
+    at = _time(value)
+    if at is None or not math.isfinite(at):
+        return None
+    try:
+        datetime.fromtimestamp(at, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return at
+
+
 def earliest_hook_at(path: Path) -> float | None:
-    """Timestamp of the oldest hook event in ``path``, or None if it has none."""
-    stamps = (_time(event.get("ts")) for event in _iter_jsonl(path))
+    """Timestamp of the oldest valid hook event in ``path``, or None if it has none.
+
+    NaN, infinities and out-of-range stamps (e.g. epoch milliseconds) are not
+    coverage: NaN compares false against every window start, and -inf would
+    claim coverage of every hour.
+    """
+    stamps = (_coverage_stamp(event.get("ts")) for event in _iter_jsonl(path))
     return min((at for at in stamps if at is not None), default=None)
 
 
