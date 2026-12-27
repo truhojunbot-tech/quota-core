@@ -273,7 +273,9 @@ class HookCoverageGuardTests(_HourlyFixture):
         valid = json.dumps({"bot": "alpha", "ts": (H + timedelta(hours=1, minutes=1)).isoformat()})
         cases = {"nan": '{"bot": "alpha", "ts": NaN}\n' + valid + "\n",
                  "neg_inf": '{"bot": "alpha", "ts": -1e999}\n' + valid + "\n",
-                 "ms_epoch": '{"bot": "alpha", "ts": 1793226600000}\n'}
+                 "ms_epoch": '{"bot": "alpha", "ts": 1793226600000}\n',
+                 # Valid JSON integer that float() cannot convert (OverflowError).
+                 "int_overflow": json.dumps({"bot": "bad", "ts": 10 ** 309}) + "\n" + valid + "\n"}
         for name, hooks in cases.items():
             with self.subTest(case=name):
                 for path in self.out.glob("*"):
@@ -293,6 +295,14 @@ class HookCoverageGuardTests(_HourlyFixture):
                 skips = [line for line in err.splitlines() if "kept stored hour" in line]
                 self.assertEqual(sorted(line.split(":")[0] for line in skips),
                                  [f"metrics_b1_hourly 20261028T{hour}Z" for hour in (20, 21, 22)])
+
+    def test_shared_parsers_ignore_unconvertible_numbers(self):
+        for value in (10 ** 309, -(10 ** 309), float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=type(value).__name__):
+                self.assertIsNone(metrics_b1._time(value))
+                self.assertIsNone(metrics_b1._nonnegative(value))
+        self.assertEqual(metrics_b1._time(10), 10.0)
+        self.assertEqual(metrics_b1._nonnegative(10), 10.0)
 
     def test_hour_without_a_stored_file_is_still_written(self):
         self.hook_log.write_text("", encoding="utf-8")

@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import os
 import re
 import sys
@@ -81,9 +80,9 @@ def hook_input(current: Path, scratch_dir: Path) -> Iterator[tuple[Path, str]]:
 
 
 def _coverage_stamp(value: object) -> float | None:
-    """A hook ``ts`` usable as coverage: finite and a representable UTC time."""
+    """A hook ``ts`` usable as coverage: a valid stamp (see _time) datetime can represent."""
     at = _time(value)
-    if at is None or not math.isfinite(at):
+    if at is None:
         return None
     try:
         datetime.fromtimestamp(at, timezone.utc)

@@ -181,25 +181,35 @@ def _session_cache(bot: str, since: float, until: float, transcript_root: Path,
             joined, len(all_transition_times))
 
 
+def _finite(value: object) -> float | None:
+    """A JSON number as a finite float; None for bools, non-numbers, NaN, ±inf, overflow."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # an int beyond float range, e.g. 10**309
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _time(value: object) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
+    """Epoch seconds from a number or ISO-8601 string; None if invalid or unconvertible."""
+    if isinstance(value, (int, float)):
+        return _finite(value)
     if isinstance(value, str):
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
             return parsed.timestamp()
-        except ValueError:
+        except (OverflowError, ValueError):
             return None
     return None
 
 
 def _nonnegative(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    number = float(value)
-    return number if math.isfinite(number) and number >= 0 else None
+    number = _finite(value)
+    return number if number is not None and number >= 0 else None
 
 
 def _row(bot: str, metric: str, source: str | None, n: int | None, value: object,
