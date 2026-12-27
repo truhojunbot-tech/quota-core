@@ -181,25 +181,35 @@ def _session_cache(bot: str, since: float, until: float, transcript_root: Path,
             joined, len(all_transition_times))
 
 
+def _finite(value: object) -> float | None:
+    """A JSON number as a finite float; None for bools, non-numbers, NaN, ±inf, overflow."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # an int beyond float range, e.g. 10**309
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _time(value: object) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
+    """Epoch seconds from a number or ISO-8601 string; None if invalid or unconvertible."""
+    if isinstance(value, (int, float)):
+        return _finite(value)
     if isinstance(value, str):
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
             return parsed.timestamp()
-        except ValueError:
+        except (OverflowError, ValueError):
             return None
     return None
 
 
 def _nonnegative(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    number = float(value)
-    return number if math.isfinite(number) and number >= 0 else None
+    number = _finite(value)
+    return number if number is not None and number >= 0 else None
 
 
 def _row(bot: str, metric: str, source: str | None, n: int | None, value: object,
@@ -301,14 +311,102 @@ def _windowed(conn: sqlite3.Connection, table: str, column: str,
     return [(value,) for matched, value in rows if matched]
 
 
-def _receipts(db_path: Path, since: float, until: float) -> list[dict[str, object]]:
+_REVIEW_TASK_COLUMNS = frozenset({"task_id", "task_type", "context", "verdict", "result_posted_at",
+                                   "created_at", "receipt_id"})
+_REVIEW_RECEIPT_COLUMNS = frozenset({"task_id", "shadow_recommendation_json", "actual_execution_json"})
+
+
+class CrewReads:
+    """One paged scan per crew tasks.db table per run, shared by its windows (#129).
+
+    The hourly job computes several windows over the same DBs; reading per
+    window scanned every table 8 times a run. Here each table is scanned once,
+    projecting one window test per registered window (the _windowed SQL, so the
+    same affinity rules), the window-gated payload, and the columns M8 reads.
+    An unregistered window, or a shared scan that failed, falls back to the
+    per-window readers, so an error stays scoped to the windows it affects.
+    """
+
+    def __init__(self, windows: list[tuple[float, float]]):
+        self.windows = list(dict.fromkeys((float(since), float(until)) for since, until in windows))
+        self._dbs: dict[str, dict[str, Any]] = {}
+
+    def _load(self, db: Path) -> dict[str, Any]:
+        key = str(db.resolve())
+        if key not in self._dbs:
+            self._dbs[key] = self._read(db)
+        return self._dbs[key]
+
+    def _scan(self, conn: sqlite3.Connection, table: str, payload: str,
+              plain: list[str]) -> list[tuple]:
+        tests = [_IN_WINDOW_SQL] * len(self.windows)
+        bounds = tuple(bound for window in self.windows for bound in window)
+        gated = f"CASE WHEN {' OR '.join(tests)} THEN {payload} END"
+        n = len(tests)
+        return [(row[:n], row[n], row[n + 1:]) for row in
+                _chunked_select(conn, table, [*tests, gated, *plain], params=bounds + bounds)]
+
+    def _read(self, db: Path) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        try:
+            with closing(_connect_ro(db)) as conn:
+                task_columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+                receipt_columns = {row[1] for row in
+                                   conn.execute("PRAGMA table_info(tokenomics_shadow_receipts)")}
+                review = (_REVIEW_TASK_COLUMNS <= task_columns
+                          and _REVIEW_RECEIPT_COLUMNS <= receipt_columns)
+                task_cols = (sorted((_REVIEW_TASK_COLUMNS | {"status", "pr_number"}) & task_columns)
+                             if review else [])
+                receipt_cols = sorted(_REVIEW_RECEIPT_COLUMNS) if review else []
+                for name, table, payload, cols in (
+                        ("tasks", "tasks", "task_id", task_cols),
+                        ("receipts", "tokenomics_shadow_receipts", "economics_json", receipt_cols)):
+                    try:
+                        out[name] = (cols, self._scan(conn, table, payload, cols))
+                    except sqlite3.Error:
+                        pass
+                out["review"] = review
+        except sqlite3.Error:
+            pass
+        return out
+
+    def window_values(self, db: Path, name: str, since: float, until: float) -> list | None:
+        """Payloads of rows in one registered window, or None to read it directly."""
+        window = (float(since), float(until))
+        entry = self._load(db).get(name) if window in self.windows else None
+        if entry is None:
+            return None
+        index = self.windows.index(window)
+        return [payload for tests, payload, _ in entry[1] if tests[index]]
+
+    def review_tables(self, db: Path) -> tuple[dict, dict] | None:
+        """M8's tasks and receipts by task_id, or None to read them directly."""
+        loaded = self._load(db)
+        if not loaded.get("review") or "tasks" not in loaded or "receipts" not in loaded:
+            return None
+        if "review_tables" not in loaded:
+            tables = []
+            for name in ("tasks", "receipts"):
+                cols, rows = loaded[name]
+                tables.append({row["task_id"]: row for row in
+                               (dict(zip(cols, plain)) for _, _, plain in rows)})
+            loaded["review_tables"] = tuple(tables)
+        return loaded["review_tables"]
+
+
+def _receipts(db_path: Path, since: float, until: float,
+              reads: CrewReads | None = None) -> list[dict[str, object]]:
     if not db_path.is_file():
         return []
-    try:
-        with closing(_connect_ro(db_path)) as conn:
-            rows = _windowed(conn, "tokenomics_shadow_receipts", "economics_json", since, until)
-    except sqlite3.Error:
-        return []
+    shared = reads.window_values(db_path, "receipts", since, until) if reads is not None else None
+    if shared is not None:
+        rows = [(raw,) for raw in shared]
+    else:
+        try:
+            with closing(_connect_ro(db_path)) as conn:
+                rows = _windowed(conn, "tokenomics_shadow_receipts", "economics_json", since, until)
+        except sqlite3.Error:
+            return []
     out = []
     for (raw,) in rows:
         try:
@@ -320,9 +418,13 @@ def _receipts(db_path: Path, since: float, until: float) -> list[dict[str, objec
     return out
 
 
-def _task_ids(db_path: Path, since: float, until: float) -> set[str] | None:
+def _task_ids(db_path: Path, since: float, until: float,
+              reads: CrewReads | None = None) -> set[str] | None:
     if not db_path.is_file():
         return None
+    shared = reads.window_values(db_path, "tasks", since, until) if reads is not None else None
+    if shared is not None:
+        return {value for value in shared if isinstance(value, str)}
     try:
         with closing(_connect_ro(db_path)) as conn:
             rows = _windowed(conn, "tasks", "task_id", since, until)
@@ -483,28 +585,31 @@ def _github_followup(bot: str, issue: object, pr_number: object,
         return None
 
 
-def _review_followup_metric(bot: str, db: Path, since: float, until: float) -> dict[str, object]:
+def _review_followup_metric(bot: str, db: Path, since: float, until: float,
+                            reads: CrewReads | None = None) -> dict[str, object]:
     if not db.is_file():
         return _row(bot, "M8", None, 0, None, "no_tasks_db")
-    try:
-        with closing(_connect_ro(db)) as conn:
-            task_columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
-            receipt_columns = {row[1] for row in conn.execute("PRAGMA table_info(tokenomics_shadow_receipts)")}
-            needed_tasks = {"task_id", "task_type", "context", "verdict", "result_posted_at", "created_at", "receipt_id"}
-            needed_receipts = {"task_id", "shadow_recommendation_json", "actual_execution_json"}
-            if not needed_tasks <= task_columns or not needed_receipts <= receipt_columns:
-                return _row(bot, "M8", str(db), None, None, "review_followup_columns_unavailable")
-            # Only the columns this join reads; never description/result blobs.
-            task_cols = sorted((needed_tasks | {"status", "pr_number"}) & task_columns)
-            receipt_cols = sorted(needed_receipts)
-            tasks = {row["task_id"]: row for row in
-                     (dict(zip(task_cols, values)) for values in
-                      _chunked_select(conn, "tasks", task_cols))}
-            receipts = {row["task_id"]: row for row in
-                        (dict(zip(receipt_cols, values)) for values in
-                         _chunked_select(conn, "tokenomics_shadow_receipts", receipt_cols))}
-    except sqlite3.Error as exc:
-        return _row(bot, "M8", str(db), None, None, f"review_followup_db_error:{type(exc).__name__}")
+    shared = reads.review_tables(db) if reads is not None else None
+    if shared is not None:
+        tasks, receipts = shared
+    else:
+        try:
+            with closing(_connect_ro(db)) as conn:
+                task_columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+                receipt_columns = {row[1] for row in conn.execute("PRAGMA table_info(tokenomics_shadow_receipts)")}
+                if not _REVIEW_TASK_COLUMNS <= task_columns or not _REVIEW_RECEIPT_COLUMNS <= receipt_columns:
+                    return _row(bot, "M8", str(db), None, None, "review_followup_columns_unavailable")
+                # Only the columns this join reads; never description/result blobs.
+                task_cols = sorted((_REVIEW_TASK_COLUMNS | {"status", "pr_number"}) & task_columns)
+                receipt_cols = sorted(_REVIEW_RECEIPT_COLUMNS)
+                tasks = {row["task_id"]: row for row in
+                         (dict(zip(task_cols, values)) for values in
+                          _chunked_select(conn, "tasks", task_cols))}
+                receipts = {row["task_id"]: row for row in
+                            (dict(zip(receipt_cols, values)) for values in
+                             _chunked_select(conn, "tokenomics_shadow_receipts", receipt_cols))}
+        except sqlite3.Error as exc:
+            return _row(bot, "M8", str(db), None, None, f"review_followup_db_error:{type(exc).__name__}")
     known = correct = eligible = unknown = 0
     github_cache: dict[str, list[object] | None] = {}
     for review in tasks.values():
@@ -628,11 +733,13 @@ def compute_metrics(since: float, until: float, crew_root: str | Path,
                     memory_db: str | Path | None = None,
                     transcript_root: str | Path | None = None,
                     lifecycle_log: str | Path | None = None,
-                    replay_adapter: ReplayAdapter | None = None) -> list[dict[str, object]]:
+                    replay_adapter: ReplayAdapter | None = None,
+                    crew_reads: CrewReads | None = None) -> list[dict[str, object]]:
     """Compute one source-attributed row per B1.3 metric per bot.
 
     The window is half-open [since, until). A missing producer or pre-A2
     retrieval path yields a reasoned null. This never writes a source.
+    ``crew_reads`` shares crew tasks.db scans across the windows of one run.
     """
     if until <= since:
         raise ValueError("until must be greater than since")
@@ -684,7 +791,7 @@ def compute_metrics(since: float, until: float, crew_root: str | Path,
     for bot in sorted(bot_names):
         db = root / bot / "tasks.db"
         events_file = root / bot / "context_events.jsonl"
-        receipts = _receipts(db, since, until)
+        receipts = _receipts(db, since, until, crew_reads)
         hooks = hook_rows[bot]
         db_source, hook_source = str(db), str(hook_path)
 
@@ -731,7 +838,7 @@ def compute_metrics(since: float, until: float, crew_root: str | Path,
                 if (event.event_type == "context_pack_built" and at is not None
                         and since <= at < until and event.task_id):
                     packs.append(event)
-        task_ids = _task_ids(db, since, until)
+        task_ids = _task_ids(db, since, until, crew_reads)
         coverage: dict[str, bool] = {}
         for event in packs:
             middle = event.extra.get("middle_bytes_by_kind") if isinstance(event.extra, Mapping) else None
@@ -766,7 +873,7 @@ def compute_metrics(since: float, until: float, crew_root: str | Path,
                            _percentile95(latencies) if latencies else None,
                            "no_retrieve_ranked_latency_receipts_in_window"))
         result.append(_served_item_metric(bot, events_file, memory_path, since, until))
-        result.append(_review_followup_metric(bot, db, since, until))
+        result.append(_review_followup_metric(bot, db, since, until, crew_reads))
     return result
 
 
