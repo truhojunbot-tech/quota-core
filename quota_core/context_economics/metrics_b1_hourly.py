@@ -6,6 +6,11 @@ inside an hour can complete their ``economics_json`` after that hour's first
 snapshot; the recompute lets those late receipts land without a new store or
 schedule. Every file records ``computed_at``; writes are temp file + rename.
 
+A stored hour is only replaced when the hook logs read this run reach back to
+its start (#128): after a rotation the recompute would see no hook events for
+it and drop every hook-only bot. Crew tasks.db tables are read once per run for
+all windows (#129).
+
 All source paths are caller-supplied. Sources are only read.
 """
 
@@ -24,7 +29,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
-from .metrics_b1 import compute_metrics, format_table
+from .agent_crew_adapter import _iter_jsonl
+from .metrics_b1 import CrewReads, _time, compute_metrics, format_table
 
 RECOMPUTE_HOURS = 3
 RETENTION = timedelta(days=14)
@@ -71,6 +77,12 @@ def hook_input(current: Path, scratch_dir: Path) -> Iterator[tuple[Path, str]]:
             yield joined, ";".join(sources)
         finally:
             joined.unlink(missing_ok=True)
+
+
+def earliest_hook_at(path: Path) -> float | None:
+    """Timestamp of the oldest hook event in ``path``, or None if it has none."""
+    stamps = (_time(event.get("ts")) for event in _iter_jsonl(path))
+    return min((at for at in stamps if at is not None), default=None)
 
 
 def _stage(path: Path, body: str) -> Path:
@@ -146,19 +158,28 @@ def run(now: datetime, output_dir: str | Path, crew_root: str | Path, hook_log: 
 
     A failed recompute keeps the earlier snapshot; only a window with no file
     yet gets an error file, so a transient failure never erases a good table.
+    A stored hour that starts before the oldest hook event read is kept as is.
     """
     output = Path(output_dir).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
     windows = hour_windows(now, recompute_hours)
     status = 0
+    crew_reads = CrewReads([(since.timestamp(), until.timestamp()) for since, until in windows])
     with hook_input(Path(hook_log).expanduser().resolve(), output) as (hooks, hook_source):
+        oldest_hook = earliest_hook_at(hooks)
         for since, until in windows:
             stem = since.strftime("%Y%m%dT%H") + "Z"
             json_path, table_path = output / f"{stem}.json", output / f"{stem}.txt"
+            if json_path.exists() and (oldest_hook is None or oldest_hook > since.timestamp()):
+                oldest = "none" if oldest_hook is None else _stamp(
+                    datetime.fromtimestamp(oldest_hook, timezone.utc))
+                print(f"metrics_b1_hourly {stem}: kept stored hour; hook coverage starts "
+                      f"{oldest}, after the window start", file=sys.stderr)
+                continue
             try:
                 rows = compute_metrics(since.timestamp(), until.timestamp(), crew_root, hooks,
                                        memory_db=memory_db, transcript_root=transcript_root,
-                                       lifecycle_log=lifecycle_log)
+                                       lifecycle_log=lifecycle_log, crew_reads=crew_reads)
                 for row in rows:
                     if row.get("source") == str(hooks):
                         row["source"] = hook_source
